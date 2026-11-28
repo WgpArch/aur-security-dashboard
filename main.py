@@ -20,6 +20,7 @@ import threading
 import platform
 import datetime
 import os
+import time
 import re
 import json
 import math 
@@ -308,63 +309,45 @@ def is_typosquat(pkg_name):
     return False
 
 def analyze_pkgbuild_content(text, is_install=False):
-    # --- Phase 1: De-obfuscation & Resolution ---
+    # --- Phase 0: Immediate Feedback (Run in main thread) ---
+    # Extract pkgname instantly so we can show "Analyzing..." with context
+    pkg_name_match = re.search(r'^pkgname\s*=\s*[\'"]?([^\'"\s]+)', text, re.MULTILINE)
+    pkg_name = pkg_name_match.group(1) if pkg_name_match else "unknown"
+    
+    # --- Phase 1: Background Work (Everything else happens in worker thread) ---
     resolved_text = resolve_pkgbuild_vars(text)
     original_decoded, decoded_text = decode_obfuscated_strings(resolved_text)
+    if decoded_text is None:
+        decoded_text = resolved_text
+    if text is None:
+        text = ""
 
+    findings = []
+    
     findings = []
     verdict = "✅ LOOKS CLEAN"
     verdict_color = "#2ecc71"
     has_critical = False
     has_warning = False
-    # --- Phase 1.5: Typosquatting Check ---
-    pkg_name_match = re.search(r'^pkgname\s*=\s*[\'"]?([^\'"\s]+)', text, re.MULTILINE)
+    
+    # --- Phase 1.5: Async Typosquatting Check ---
     if pkg_name_match:
-        pkg_name = pkg_name_match.group(1)
-        if is_typosquat(pkg_name):
-            findings.append(("⚠️ WARNING", "Typosquat Risk", f"'{pkg_name}' is suspiciously similar to an official package.", "#f39c12"))
-            has_warning = True
-    # --- Phase 3: SARIF Report Generation ---
-    import sarif_output
-    import datetime
+        # Only check if we have a fresh cache; otherwise skip silently
+        cache_file = os.path.expanduser("~/.cache/aur-security-dashboard/official_pkgs.txt")
+        if os.path.exists(cache_file) and (time.time() - os.path.getmtime(cache_file)) < 604800:
+            if is_typosquat(pkg_name):
+                findings.append(("⚠️ WARNING", "Typosquat Risk", f"'{pkg_name}' is suspiciously similar to an official package.", "#f39c12"))
+                has_warning = True
+        # If no cache, we skip typosquat entirely instead of blocking
     
-    pkg_name = "unknown"
-    if pkg_name_match:
-        pkg_name = pkg_name_match.group(1)
-    
-    # Ensure report directory exists
-    report_dir = os.path.expanduser("~/.local/share/aur-security-dashboard/reports")
-    os.makedirs(report_dir, exist_ok=True)
-    
-    # Generate and save SARIF file
-    timestamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
-    sarif_file = os.path.join(report_dir, f"{pkg_name}-{timestamp}.sarif")
-    
-    try:
-        with open(sarif_file, 'w') as f:
-            f.write(sarif_output.generate_sarif(findings, pkg_name))
-    except Exception as e:
-        print(f"Warning: Could not save SARIF report: {e}")
-
-    # --- Phase 4: Final Verdict Logic ---
-    if has_critical:
-        verdict = "🔴 MALICIOUS PATTERNS DETECTED"
-        verdict_color = "#e74c3c"
-    elif has_warning:
-        verdict = "⚠️ SUSPICIOUS ACTIVITY"
-        verdict_color = "#f39c12"
-        
-    return verdict, verdict_color, findings
-
     # --- Phase 2: Scanning Loop ---
-    # --- Phase 2: Scanning Loop ---
-    texts_to_scan = [
-        ("Original", text), 
-        ("Resolved/Decoded", decoded_text)
-    ]
+        texts_to_scan = []
+    if text is not None:
+        texts_to_scan.append(("Original", text))
+    if decoded_text is not None:
+        texts_to_scan.append(("Resolved/Decoded", decoded_text))
     
     for source_name, scan_text in texts_to_scan:
-        # 1. Provenance & Hygiene (Only run on 'Original' to avoid duplicate warnings)
         if source_name == "Original":
             if "sha256sums=('SKIP'" in scan_text or 'sha256sums=("SKIP"' in scan_text:
                 is_pinned = bool(re.search(r"source=\([^)]*(#tag=|#commit=|\.git)", scan_text))
@@ -372,60 +355,112 @@ def analyze_pkgbuild_content(text, is_install=False):
                     findings.append(("⚠️ WARNING", "Missing Checksums", "SKIP used without pinned git tag/commit.", "#f39c12"))
                     has_warning = True
             if ".install=" in scan_text:
-                findings.append(("⚠️ WARNING", "Install Script", "Package uses a custom .install script (post-install hooks).", "#f39c12"))
+                findings.append(("⚠️ WARNING", "Install Script", "Package uses a custom .install script.", "#f39c12"))
                 has_warning = True
             if re.search(r'source=\(.*git\+', scan_text) or re.search(r'source=\(.*\.git\b', scan_text):
-                 findings.append(("ℹ️ INFO", "VCS Package", "Source is a live git repo. Code can change after this review.", "#3498db"))
-def analyze_workflow_content(text):
-    """Analyze GitHub Actions YAML for supply chain threats."""
-    findings = []
-    verdict = "✅ LOOKS CLEAN"
-    verdict_color = "#2ecc71"
-    has_critical = False
-    has_warning = False
-
-    # CI-001: Secret exfiltration via curl/wget pipe to shell
-    if re.search(r'(curl|wget)\s+.*\|\s*(ba)?sh', text, re.IGNORECASE):
-        findings.append(("🔴 CRITICAL", "[CI-001] Secret Exfiltration",
-                        "Curl/wget piped to shell detected in workflow.", "#e74c3c"))
-        has_critical = True
-
-    # CI-002: Overly permissive GITHUB_TOKEN
-    if re.search(r'permissions:\s*write-all', text, re.IGNORECASE):
-        findings.append(("⚠️ WARNING", "[CI-002] Overly Permissive Token",
-                        "GITHUB_TOKEN has write-all permissions.", "#f39c12"))
-        has_warning = True
-
-    # CI-003: Unpinned third-party actions
-    if re.search(r'uses:\s+\S+@(?!sha256:)[a-zA-Z]', text):
-        findings.append(("⚠️ WARNING", "[CI-003] Unpinned Action",
-                        "Third-party action not pinned to SHA.", "#f39c12"))
-        has_warning = True
-
-    # CI-004: Hardcoded secrets (basic heuristic)
-    hardcoded_patterns = [
-        r'(?:password|passwd|pwd)\s*[:=]\s*[\'"][^$][^\'"]{8,}[\'"]',
-        r'(?:api[_-]?key|apikey)\s*[:=]\s*[\'"][A-Za-z0-9]{20,}[\'"]',
-        r'(?:token|secret)\s*[:=]\s*[\'"][A-Za-z0-9+/]{20,}={0,2}[\'"]',
-    ]
-    for pattern in hardcoded_patterns:
-        if re.search(pattern, text, re.IGNORECASE):
-            findings.append(("🔴 CRITICAL", "[CI-004] Hardcoded Secret",
-                            "Potential hardcoded credential found in workflow.", "#e74c3c"))
+                findings.append(("ℹ️ INFO", "VCS Package", "Source is a live git repo.", "#3498db"))
+        
+        build_systems = []
+        if "cargo " in scan_text or "cargo build" in scan_text: build_systems.append("Rust/Cargo")
+        if "cmake " in scan_text or "cmake .." in scan_text: build_systems.append("CMake")
+        if "ninja" in scan_text: build_systems.append("Ninja")
+        if "meson " in scan_text: build_systems.append("Meson")
+        if "go build" in scan_text: build_systems.append("Go")
+        if "pip install" in scan_text or "python setup.py" in scan_text: build_systems.append("Python/Pip")
+        if "npm install" in scan_text or "npm i " in scan_text: build_systems.append("Node/NPM")
+        if "yarn install" in scan_text or "yarn add" in scan_text: build_systems.append("Node/Yarn")
+        if "pnpm install" in scan_text or "pnpm add" in scan_text: build_systems.append("Node/PNPM")
+        if build_systems and not any(f[1] == "Toolchain Detected" for f in findings):
+            findings.append(("🔧 BUILD", "Toolchain Detected", f"{', '.join(build_systems)} executes code during build.", "#3498db"))
+            
+        red_flags = [
+            (r'curl\s+.*\|\s*(ba)?sh', "Pipes curl directly to shell"),
+            (r'wget\s+.*\|\s*(ba)?sh', "Pipes wget directly to shell"),
+            (r'eval\s+', "Uses eval()"),
+            (r'base64\s+-d', "Decodes base64"),
+            (r'chmod\s+[0-7]*4[0-7]*', "Sets SUID/SGID permissions"),
+            (r'setcap\s+', "Sets Linux capabilities"),
+            (r'/dev/shm/', "Writes to shared memory"),
+            (r'~/.bashrc|~/.profile|~/.zshrc', "Modifies user shell profiles"),
+            (r'/etc/systemd/', "Drops systemd service files"),
+            (r'\\x[0-9a-fA-F]{2}.*\\x[0-9a-fA-F]{2}', "Hex-escape obfuscation detected"),
+            (r'install\s+-m\s*4[0-7]{3}', "SUID bit planted via install command"),
+            (r'source=\([^)]*http://[^)]*\)', "Insecure HTTP source URL"),
+            (r'source=\([^)]*\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b', "Raw IP address in source URL"),
+            (r'source=\([^)]*(pastebin|gist\.github\.com|ghostbin)', "Source fetched from ephemeral paste site"),
+        ]
+        for pattern, desc in red_flags:
+            if re.search(pattern, scan_text):
+                findings.append(("🔴 CRITICAL", "Red Flag", desc, "#e74c3c"))
+                has_critical = True
+                
+        threat_intel_signatures = {
+            "CRITICAL": [
+                (r"tailscale\s+up", "Tailscale tunnel initiation"),
+                (r"ngrok\s+http", "Ngrok tunnel initiation"),
+                (r"cloudflared\s+tunnel", "Cloudflare tunnel initiation"),
+                (r">>\s*~\/\.ssh\/authorized_keys", "SSH key persistence injection"),
+                (r"ssh-keygen\s+-t", "SSH key generation"),
+                (r"useradd.*-G.*(wheel|sudo)", "User creation with sudo/wheel group"),
+                (r"usermod.*-aG.*(wheel|sudo)", "User modification to add sudo/wheel group"),
+                (r"echo\s+['\"].*['\"]\s*\|\s*chpasswd", "Hardcoded password injection via chpasswd"),
+                (r"passwd\s+--stdin", "Hardcoded password injection via passwd --stdin"),
+            ],
+            "HIGH": [
+                (r"sed\s+-i.*sshd_config", "SSHD configuration tampering"),
+                (r"PasswordAuthentication\s+yes", "Enabling SSH password authentication"),
+                (r"systemctl\s+enable\s+sshd", "Enabling SSHD service"),
+                (r"systemctl\s+start\s+sshd", "Starting SSHD service"),
+                (r"(npm|yarn|pnpm)\s+(install|i|add)\b(?!.*--frozen-lockfile)", "Node dependency install without frozen lockfile"),
+            ]
+        }
+        for severity, patterns in threat_intel_signatures.items():
+            for pattern, desc in patterns:
+                if re.search(pattern, scan_text):
+                    color = "#e74c3c" if severity == "CRITICAL" else "#f39c12"
+                    sev_label = f"⛔ {severity}" if severity == "CRITICAL" else f"⚠️ {severity}"
+                    findings.append((sev_label, "Threat Intel Match", desc, color))
+                    if severity == "CRITICAL": has_critical = True
+                    else: has_warning = True
+                    
+        if re.search(r'build\(\)\s*\{.*?(curl|wget|nc\s)', scan_text, re.DOTALL):
+            findings.append(("⛔ CRITICAL", "Network in build()", "Fetches external data during build phase.", "#e74c3c"))
             has_critical = True
-            break
+            
+        long_strings = re.findall(r'[A-Za-z0-9+/=]{60,}', scan_text)
+        for s in long_strings:
+            if shannon_entropy(s) > 4.8:
+                findings.append(("⚠️ WARNING", "High Entropy Blob", "Found a long, highly randomized string.", "#f39c12"))
+                has_warning = True
+                break
+                
+        b64_matches = re.findall(r'[A-Za-z0-9+/]{40,}={0,2}', scan_text)
+        for match in b64_matches:
+            try:
+                decoded = base64.b64decode(match).decode('utf-8', errors='ignore')
+                if len(decoded) > 10:
+                    for pattern, desc in red_flags:
+                        if re.search(pattern, decoded):
+                            findings.append(("⛔ CRITICAL", "Hidden in Base64", f"Decoded payload contains: {desc}", "#e74c3c"))
+                            has_critical = True
+            except Exception: pass
+            
+        if is_install:
+            for severity, patterns in INSTALL_SIGNATURES.items():
+                for pattern, desc in patterns:
+                    if re.search(pattern, scan_text):
+                        color = "#e74c3c" if severity == "CRITICAL" else "#f39c12"
+                        sev_label = f"⛔ {severity}" if severity == "CRITICAL" else f"⚠️ {severity}"
+                        findings.append((sev_label, "Install Hook Match", desc, color))
+                        if severity == "CRITICAL": has_critical = True
+                        else: has_warning = True
+                        
+    # --- Phase 3: Final Verdict ---
+    if has_critical: verdict, verdict_color = "⛔ DO NOT INSTALL", "#e74c3c"
+    elif has_warning: verdict, verdict_color = "⚠️ REVIEW MANUALLY", "#f39c12"
+    
+    return verdict, verdict_color, findings
 
-    # CI-005: PR trigger with write access
-    if re.search(r'on:\s*\n\s*pull_request', text, re.IGNORECASE) and \
-       re.search(r'permissions:\s*write', text, re.IGNORECASE):
-        findings.append(("⚠️ WARNING", "[CI-005] PR Trigger + Write Access",
-                        "Workflow runs on PR with write permissions. Fork PRs can exfiltrate secrets.", "#f39c12"))
-        has_warning = True
-
-    # --- SARIF Report Generation ---
-    import sarif_output
-    import datetime
-    import os
 
     report_dir = os.path.expanduser("~/.local/share/aur-security-dashboard/reports")
     os.makedirs(report_dir, exist_ok=True)

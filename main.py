@@ -1584,20 +1584,36 @@ class SecurityApp(Adw.Application):
 
         info_label = Gtk.Label(label="System Information", xalign=0, margin_top=30, margin_bottom=10)
         settings_box.append(info_label)
+        settings_scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        settings_scroll = Gtk.ScrolledWindow(vexpand=True, hexpand=True)
+        settings_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
 
-        info_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)  # ← Add this
-        info_box.append(Gtk.Label(label=f"Hostname: {platform.node()}", xalign=0))
-        info_box.append(Gtk.Label(label=f"Kernel: {platform.release()}", xalign=0))
+        info_label = Gtk.Label(label="System Information", xalign=0, margin_top=30, margin_bottom=10)
+        settings_box.append(info_label)
+
+        settings_box.append(Gtk.Label(label=f"Hostname: {platform.node()}", xalign=0, margin_bottom=5))
+        settings_box.append(Gtk.Label(label=f"Kernel: {platform.release()}", xalign=0, margin_bottom=5))
         try:
-          uptime_res = subprocess.run(["uptime", "-p"], capture_output=True, text=True)  
-          info_box.append(Gtk.Label(label=f"Uptime: {uptime_res.stdout.strip().replace('up ', '')}", xalign=0)) 
-        except Exception:  # ← same level as 'try'
-          pass
-          
-        self.stack.add_titled(settings_box, "settings", "Settings") 
+            with open('/proc/uptime', 'r') as f:
+                total_seconds = int(float(f.read().split()[0]))
+            days, rem = divmod(total_seconds, 86400)
+            hours, rem = divmod(rem, 3600)
+            minutes, _ = divmod(rem, 60)
+            if days > 0:
+                uptime_str = f"{days}d {hours}h {minutes}m"
+            elif hours > 0:
+                uptime_str = f"{hours}h {minutes}m"
+            else:
+                uptime_str = f"{minutes}m"
+            settings_box.append(Gtk.Label(label=f"Uptime: {uptime_str}", xalign=0, margin_bottom=5))
+        except Exception as e:
+            print(f"Uptime read failed: {e}", file=sys.stderr, flush=True)
+            settings_box.append(Gtk.Label(label="Uptime: Unavailable", xalign=0, margin_bottom=5))
 
+        settings_scroll.set_child(settings_box)
+        self.stack.add_titled(settings_scroll, "settings", "Settings")
         # =========================================================================
-        # TAB 13: PAM BAIT MONITOR (Lazy-loaded to prevent early GTK init)
+        # TAB 13: PAM BAIT MONITOR 
         # =========================================================================
         try:
             import importlib

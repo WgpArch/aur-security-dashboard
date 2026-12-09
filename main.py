@@ -1116,6 +1116,111 @@ class SecurityApp(Adw.Application):
             threading.Thread(target=do_scan, daemon=True).start()
 
         self.proc_scan_btn.connect("clicked", run_proc_scan)
+        # --- CyberStrikeAI Persistence Scanner (Static Check) ---
+        persist_label = Gtk.Label(label="Persistence Mechanism Scan", xalign=0, margin_top=30, margin_bottom=10)
+        # --- CyberStrikeAI Persistence Scanner (Static Check) ---
+        persist_label = Gtk.Label(label="Persistence Mechanism Scan", xalign=0, margin_top=30, margin_bottom=10)
+
+        # Safely find the parent box by traversing up the widget tree
+        parent_widget = self.proc_listbox.get_parent()
+        while parent_widget and not isinstance(parent_widget, Gtk.Box):
+            parent_widget = parent_widget.get_parent()
+
+        if parent_widget:
+            parent_widget.append(persist_label)
+
+            persist_results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            parent_widget.append(persist_results_box)
+
+            try:
+                # Check crontab for @reboot entries pointing to /tmp or /dev/shm
+                cron_out = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=5)
+                if cron_out.returncode == 0:
+                    for line in cron_out.stdout.splitlines():
+                        if "@reboot" in line and ("/tmp/" in line or "/dev/shm/" in line):
+                            row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
+                            label = Gtk.Label(
+                                label=f"<span foreground='#e74c3c' weight='bold'>⛔ CRITICAL - Cron Persistence</span>\nSuspicious @reboot entry: {line.strip()}",
+                                use_markup=True, xalign=0, wrap=True
+                            )
+                            row.set_child(label)
+                            persist_results_box.append(row)
+            except Exception:
+                pass
+
+            try:
+                # Check shell profiles for suspicious appends
+                for profile in [".bashrc", ".profile", ".zshrc"]:
+                    path = os.path.expanduser(f"~/{profile}")
+                    if os.path.exists(path):
+                        with open(path, 'r') as f:
+                            content = f.read()
+                        if any(keyword in content for keyword in ["cyberstrike", "beacon", "socks5", "/tmp/", "/dev/shm/"]):
+                            row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
+                            label = Gtk.Label(
+                                label=f"<span foreground='#f39c12' weight='bold'>⚠️ WARNING - Profile Tampering</span>\nSuspicious content found in ~/{profile}",
+                                use_markup=True, xalign=0, wrap=True
+                            )
+                            row.set_child(label)
+                            persist_results_box.append(row)
+            except Exception:
+                pass
+
+            # If no findings, show clean status
+            if not persist_results_box.get_first_child():
+                row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
+                label = Gtk.Label(
+                    label="<span foreground='#2ecc71'>✅ No persistence mechanisms detected</span>",
+                    use_markup=True, xalign=0
+                )
+                row.set_child(label)
+                persist_results_box.append(row)
+
+        persist_results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+
+        try:
+            # Check crontab for @reboot entries pointing to /tmp or /dev/shm
+            cron_out = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=5)
+            if cron_out.returncode == 0:
+                for line in cron_out.stdout.splitlines():
+                    if "@reboot" in line and ("/tmp/" in line or "/dev/shm/" in line):
+                        row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
+                        label = Gtk.Label(
+                            label=f"<span foreground='#e74c3c' weight='bold'>⛔ CRITICAL - Cron Persistence</span>\nSuspicious @reboot entry: {line.strip()}",
+                            use_markup=True, xalign=0, wrap=True
+                        )
+                        row.set_child(label)
+                        persist_results_box.append(row)
+        except Exception:
+            pass
+
+        try:
+            # Check shell profiles for suspicious appends
+            for profile in [".bashrc", ".profile", ".zshrc"]:
+                path = os.path.expanduser(f"~/{profile}")
+                if os.path.exists(path):
+                    with open(path, 'r') as f:
+                        content = f.read()
+                    if any(keyword in content for keyword in ["cyberstrike", "beacon", "socks5", "/tmp/", "/dev/shm/"]):
+                        row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
+                        label = Gtk.Label(
+                            label=f"<span foreground='#f39c12' weight='bold'>⚠️ WARNING - Profile Tampering</span>\nSuspicious content found in ~/{profile}",
+                            use_markup=True, xalign=0, wrap=True
+                        )
+                        row.set_child(label)
+                        persist_results_box.append(row)
+        except Exception:
+            pass
+
+        # If no findings, show clean status
+        if not persist_results_box.get_first_child():
+            row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
+            label = Gtk.Label(
+                label="<span foreground='#2ecc71'>✅ No persistence mechanisms detected</span>",
+                use_markup=True, xalign=0
+            )
+            row.set_child(label)
+            persist_results_box.append(row)
 
         # =========================================================================
         # TAB 7: SYSTEMD SERVICE AUDITOR

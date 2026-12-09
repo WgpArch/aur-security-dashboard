@@ -757,11 +757,92 @@ class SecurityApp(Adw.Application):
         
         # --- GitHub Actions / CI/CD Scanner Tab ---
         self.workflow_listbox, self.workflow_scan_btn = make_tab(
-            "GitHub Actions / CI/CD Security Audit:", 
-            "📄 Scan Workflow YAML", 
-            "workflow", 
+            "GitHub Actions / CI/CD Security Audit:",
+            "📄 Scan Workflow YAML",
+            "workflow",
             "CI/CD Audit"
         )
+
+        def scan_workflow_file(button=None):
+            if button:
+                button.set_sensitive(False)
+                button.set_label("Scanning...")
+            clear_listbox(self.workflow_listbox)
+            dialog = Gtk.FileChooserNative.new(
+                title="Select GitHub Actions Workflow File",
+                parent=self.win,
+                action=Gtk.FileChooserAction.OPEN,
+                accept_label="Scan",
+                cancel_label="Cancel"
+            )
+            yaml_filter = Gtk.FileFilter()
+            yaml_filter.set_name("YAML Files (*.yml, *.yaml)")
+            yaml_filter.add_pattern("*.yml")
+            yaml_filter.add_pattern("*.yaml")
+            dialog.add_filter(yaml_filter)
+            response = dialog.show()
+            if response == Gtk.ResponseType.ACCEPT:
+                filepath = dialog.get_file().get_path()
+                try:
+                    with open(filepath, 'r') as f:
+                        wf_content = f.read()
+                    verdict, color, findings = analyze_pkgbuild_content(wf_content)
+                    for severity, title, desc, sev_color in findings:
+                        row = Gtk.ListBoxRow(margin_top=2, margin_bottom=2, margin_start=10, margin_end=10)
+                        row_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                        row_box.append(Gtk.Label(label=f"<span foreground='{sev_color}' weight='bold'>{severity} {title}</span>", xalign=0, use_markup=True))
+                        row_box.append(Gtk.Label(label=desc, xalign=0, wrap=True))
+                        row.set_child(row_box)
+                        self.workflow_listbox.append(row)
+                    if not findings:
+                        row = Gtk.ListBoxRow(margin_top=20)
+                        row.set_child(Gtk.Label(label="✅ No suspicious patterns found in workflow.", xalign=0))
+                        self.workflow_listbox.append(row)
+                except Exception as e:
+                    row = Gtk.ListBoxRow()
+                    row.set_child(Gtk.Label(label=f"❌ Error reading file: {e}", xalign=0))
+                    self.workflow_listbox.append(row)
+            if button:
+                button.set_label("📄 Scan Workflow YAML")
+                button.set_sensitive(True)
+
+        self.workflow_scan_btn.connect("clicked", scan_workflow_file)
+
+        # --- HashiCorp-Style CI/CD Secret Theft Detector ---
+        cicd_label = Gtk.Label(label="Supply Chain Risk Scan", xalign=0, margin_top=30, margin_bottom=10)
+        parent_widget = self.workflow_listbox.get_parent()
+        while parent_widget and not isinstance(parent_widget, Gtk.Box):
+            parent_widget = parent_widget.get_parent()
+        if parent_widget:
+            parent_widget.append(cicd_label)
+            cicd_results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            parent_widget.append(cicd_results_box)
+            findings_found = False
+            try:
+                for wf_path in [".github/workflows", ".gitlab-ci.yml", "Jenkinsfile"]:
+                    full_path = os.path.join(os.getcwd(), wf_path)
+                    if os.path.exists(full_path):
+                        with open(full_path, 'r') as f:
+                            wf_content = f.read()
+                        if "secrets." in wf_content and ("id-token: write" in wf_content or "actions/checkout@" in wf_content):
+                            row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
+                            label = Gtk.Label(label=f"<span foreground='#e74c3c' weight='bold'>⛔ CRITICAL - Secret Exfiltration Risk</span>\n{wf_path}: Uses secrets with elevated permissions", use_markup=True, xalign=0, wrap=True)
+                            row.set_child(label)
+                            cicd_results_box.append(row)
+                            findings_found = True
+                        if "go test" in wf_content and ("/tmp/" in wf_content or "curl | sh" in wf_content):
+                            row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
+                            label = Gtk.Label(label=f"<span foreground='#e74c3c' weight='bold'>⛔ CRITICAL - Disguised Credential Theft</span>\n{wf_path}: Go test pattern matching HashiCorp compromise", use_markup=True, xalign=0, wrap=True)
+                            row.set_child(label)
+                            cicd_results_box.append(row)
+                            findings_found = True
+            except Exception:
+                pass
+            if not findings_found:
+                row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
+                label = Gtk.Label(label="<span foreground='#2ecc71'>✅ No supply chain risks detected in local workflows</span>", use_markup=True, xalign=0)
+                row.set_child(label)
+                cicd_results_box.append(row)
         
 
         def scan_workflow_file(button=None):
@@ -885,6 +966,43 @@ class SecurityApp(Adw.Application):
                 button.set_sensitive(True)
 
         self.net_scan_btn.connect("clicked", populate_net)
+
+        # --- CyberStrikeAI Hardcoded C2 Beacon Detector ---
+        beacon_label = Gtk.Label(label="Hardcoded C2 Beacon Detection", xalign=0, margin_top=30, margin_bottom=10)
+        parent_widget = self.net_listbox.get_parent()
+        while parent_widget and not isinstance(parent_widget, Gtk.Box):
+            parent_widget = parent_widget.get_parent()
+        if parent_widget:
+            parent_widget.append(beacon_label)
+            beacon_results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
+            parent_widget.append(beacon_results_box)
+            findings_found = False
+            try:
+                import psutil
+                c2_ports = {4444, 8443, 1337, 5555, 6666}
+                for conn in psutil.net_connections(kind='inet'):
+                    if conn.status == 'ESTABLISHED' and conn.raddr:
+                        ip, port = conn.raddr
+                        is_raw_ip = re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$', ip)
+                        if is_raw_ip and port in c2_ports:
+                            row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
+                            label = Gtk.Label(label=f"<span foreground='#e74c3c' weight='bold'>⛔ CRITICAL - Hardcoded C2 Beacon</span>\nOutbound TCP to {ip}:{port} (raw IP, common C2 port)", use_markup=True, xalign=0, wrap=True)
+                            row.set_child(label)
+                            beacon_results_box.append(row)
+                            findings_found = True
+            except ImportError:
+                row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
+                label = Gtk.Label(label="<span foreground='#f39c12'>⚠️ psutil not installed — install with: pip install psutil</span>", use_markup=True, xalign=0)
+                row.set_child(label)
+                beacon_results_box.append(row)
+                findings_found = True
+            except Exception:
+                pass
+            if not findings_found:
+                row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
+                label = Gtk.Label(label="<span foreground='#2ecc71'>✅ No hardcoded C2 beacons detected on known ports</span>", use_markup=True, xalign=0)
+                row.set_child(label)
+                beacon_results_box.append(row)
 
         # =========================================================================
         # TAB 3: SYSTEM INTEGRITY

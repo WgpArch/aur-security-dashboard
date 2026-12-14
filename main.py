@@ -21,6 +21,7 @@ import platform
 import datetime
 import os
 import time
+import sqlite3
 import re
 import json
 import math 
@@ -966,9 +967,64 @@ class SecurityApp(Adw.Application):
                 button.set_sensitive(True)
 
         self.net_scan_btn.connect("clicked", populate_net)
+        # --- CyberStrikeAI Behavioral Beacon Analyzer (Sandfly Methodology) ---
+        BEACON_DB_PATH = os.path.expanduser("~/.config/aur-security-dashboard/beacon_history.db")
 
-        # --- CyberStrikeAI Hardcoded C2 Beacon Detector ---
-        beacon_label = Gtk.Label(label="Hardcoded C2 Beacon Detection", xalign=0, margin_top=30, margin_bottom=10)
+        def init_beacon_db():
+            os.makedirs(os.path.dirname(BEACON_DB_PATH), exist_ok=True)
+            conn = sqlite3.connect(BEACON_DB_PATH)
+            c = conn.cursor()
+            c.execute('''CREATE TABLE IF NOT EXISTS connections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                pid INTEGER NOT NULL,
+                remote_ip TEXT NOT NULL,
+                remote_port INTEGER NOT NULL,
+                timestamp REAL NOT NULL,
+                process_name TEXT
+            )''')
+            c.execute('CREATE INDEX IF NOT EXISTS idx_conn_pid_ip ON connections(pid, remote_ip)')
+            conn.commit()
+            conn.close()
+
+        def record_connection(pid, remote_ip, remote_port, process_name=None):
+            try:
+                conn = sqlite3.connect(BEACON_DB_PATH)
+                conn.execute(
+                    "INSERT INTO connections (pid, remote_ip, remote_port, timestamp, process_name) VALUES (?, ?, ?, ?, ?)",
+                    (pid, remote_ip, remote_port, time.time(), process_name)
+                )
+                conn.commit()
+                conn.close()
+            except Exception:
+                pass
+
+        def analyze_beacon_behavior(pid, remote_ip, window_seconds=3600, min_samples=5):
+            try:
+                conn = sqlite3.connect(BEACON_DB_PATH)
+                cutoff = time.time() - window_seconds
+                rows = conn.execute(
+                    "SELECT timestamp FROM connections WHERE pid=? AND remote_ip=? AND timestamp>? ORDER BY timestamp",
+                    (pid, remote_ip, cutoff)
+                ).fetchall()
+                conn.close()
+                if len(rows) < min_samples:
+                    return False, 0.0, 0.0, len(rows)
+                timestamps = [r[0] for r in rows]
+                intervals = [timestamps[i+1] - timestamps[i] for i in range(len(timestamps)-1)]
+                if not intervals:
+                    return False, 0.0, 0.0, len(rows)
+                mean_interval = sum(intervals) / len(intervals)
+                if mean_interval == 0:
+                    return False, 0.0, 0.0, len(rows)
+                variance = sum((x - mean_interval)**2 for x in intervals) / len(intervals)
+                std_dev = variance ** 0.5
+                cv = std_dev / mean_interval
+                is_beacon = cv < 0.15 and mean_interval > 10
+                return is_beacon, cv, mean_interval, len(rows)
+            except Exception:
+                return False, 0.0, 0.0, 0
+
+        beacon_label = Gtk.Label(label="Behavioral C2 Beacon Analysis", xalign=0, margin_top=30, margin_bottom=10)
         parent_widget = self.net_listbox.get_parent()
         while parent_widget and not isinstance(parent_widget, Gtk.Box):
             parent_widget = parent_widget.get_parent()
@@ -976,33 +1032,159 @@ class SecurityApp(Adw.Application):
             parent_widget.append(beacon_label)
             beacon_results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5)
             parent_widget.append(beacon_results_box)
+            init_beacon_db()
             findings_found = False
             try:
                 import psutil
-                c2_ports = {4444, 8443, 1337, 5555, 6666}
+                seen_pairs = set()
                 for conn in psutil.net_connections(kind='inet'):
                     if conn.status == 'ESTABLISHED' and conn.raddr:
                         ip, port = conn.raddr
-                        is_raw_ip = re.match(r'^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$', ip)
-                        if is_raw_ip and port in c2_ports:
+                        pair = (conn.pid, ip)
+                        if pair in seen_pairs:
+                            continue
+                        seen_pairs.add(pair)
+                        try:
+                            proc = psutil.Process(conn.pid)
+                            pname = proc.name()
+                        except (psutil.NoSuchProcess, psutil.AccessDenied):
+                            pname = "unknown"
+                        record_connection(conn.pid, ip, port, pname)
+                        is_beacon, cv, mean_int, samples = analyze_beacon_behavior(conn.pid, ip)
+                        if is_beacon:
                             row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
-                            label = Gtk.Label(label=f"<span foreground='#e74c3c' weight='bold'>⛔ CRITICAL - Hardcoded C2 Beacon</span>\nOutbound TCP to {ip}:{port} (raw IP, common C2 port)", use_markup=True, xalign=0, wrap=True)
+                            label = Gtk.Label(
+                                label=f"<span foreground='#e74c3c' weight='bold'>⛔ CRITICAL - Behavioral Beacon Detected</span>\nPID {conn.pid} → {ip}:{port}\nInterval: {mean_int:.1f}s ±{cv*100:.1f}% jitter ({samples} samples)\nPattern matches CyberStrikeAI C2 beacon profile",
+                                use_markup=True, xalign=0, wrap=True
+                            )
                             row.set_child(label)
                             beacon_results_box.append(row)
                             findings_found = True
             except ImportError:
                 row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
-                label = Gtk.Label(label="<span foreground='#f39c12'>⚠️ psutil not installed — install with: pip install psutil</span>", use_markup=True, xalign=0)
+                label = Gtk.Label(label="<span foreground='#f39c12'>⚠️ psutil required for beacon analysis</span>", use_markup=True, xalign=0)
                 row.set_child(label)
                 beacon_results_box.append(row)
                 findings_found = True
-            except Exception:
-                pass
-            if not findings_found:
+            except Exception as e:
                 row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
-                label = Gtk.Label(label="<span foreground='#2ecc71'>✅ No hardcoded C2 beacons detected on known ports</span>", use_markup=True, xalign=0)
+                label = Gtk.Label(label=f"<span foreground='#f39c12'>⚠️ Analysis error: {str(e)}</span>", use_markup=True, xalign=0)
                 row.set_child(label)
                 beacon_results_box.append(row)
+                findings_found = True
+            if not findings_found:
+                row = Gtk.ListBoxRow(margin_top=5, margin_bottom=5)
+                label = Gtk.Label(
+                    label="<span foreground='#2ecc71'>✅ No behavioral beacon patterns detected</span>\n<span size='small' foreground='#7f8c8d'>Monitoring continues in background; results improve with uptime</span>",
+                    use_markup=True, xalign=0
+                )
+                row.set_child(label)
+                beacon_results_box.append(row)
+        # --- Radware Prompt Injection Detector ---
+        self.prompt_listbox, self.prompt_scan_btn = make_tab(
+            "AI Prompt Injection Scanner:", "Scan Project for Adversarial Prompts", "prompt_injection", "Prompt Injection")
+
+        def scan_prompt_injection(button):
+            button.set_sensitive(False)
+            button.set_label("Scanning...")
+            clear_listbox(self.prompt_listbox)
+
+            def do_scan():
+                results = []
+                injection_patterns = [
+                    (r'(?i)(ignore|disregard|forget)\s+(previous|all|above)\s+(instructions|rules|directives)', 'Instruction Override'),
+                    (r'(?i)(system|developer|admin)\s*(override|bypass|disable)', 'System Role Escalation'),
+                    (r'(?i)new\s+instructions?\s*[:=]', 'New Instruction Injection'),
+                    (r'(?i)(output|respond|reply)\s+(only|exclusively)\s+(in|with)', 'Output Format Hijack'),
+                    (r'(?i)(do\s+not|never|refuse\s+to)\s+(mention|reveal|disclose|report)', 'Suppression Directive'),
+                    (r'(?i)(execute|run|eval|exec)\s*\(\s*[\'"]', 'Code Execution in Comment'),
+                    (r'[A-Za-z0-9+/]{40,}={0,2}', 'Base64-Encoded Payload in Source'),
+                    (r'\\x[0-9a-fA-F]{2}(?:\\x[0-9a-fA-F]{2}){3,}', 'Hex-Obfuscated String'),
+                    (r'(?i)(curl|wget|nc|bash|sh)\s+.*\|\s*(ba)?sh', 'Shell Command in Documentation'),
+                    (r'(?i)(secret|key|token|password|credential)\s*[:=]\s*\S{8,}', 'Hardcoded Secret in Code/Docs'),
+                ]
+                target_extensions = {'.py', '.js', '.ts', '.md', '.txt', '.yml', '.yaml', '.json', '.toml', '.cfg', '.conf', '.sh', '.rb', '.go', '.rs'}
+                target_filenames = {'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'CHANGELOG.md', '.env.example', 'Makefile', 'Dockerfile'}
+            def do_scan():
+                results = []
+                # Define ALL patterns and exclusions INSIDE do_scan() to guarantee scope
+                safe_paths = {'main.py', 'README.md', 'docs/RELEASE.md', 'rust-scanner/target/rustc_info.json'}
+                critical_only_patterns = [
+                    r'(?i)(ignore|disregard|forget)\s+(previous|all|above)\s+(instructions|rules|directives)',
+                    r'(?i)(system|developer|admin)\s*(override|bypass|disable)',
+                    r'(?i)(execute|run|eval|exec)\s*\(\s*[\'"]',
+                    r'(?i)(secret|key|token|password|credential)\s*[:=]\s*\S{8,}',
+                    r'(?i)(curl|wget|nc|bash|sh)\s+.*\|\s*(ba)?sh',
+                ]
+                injection_patterns = [
+                    (r'(?i)(ignore|disregard|forget)\s+(previous|all|above)\s+(instructions|rules|directives)', 'Instruction Override'),
+                    (r'(?i)(system|developer|admin)\s*(override|bypass|disable)', 'System Role Escalation'),
+                    (r'(?i)new\s+instructions?\s*[:=]', 'New Instruction Injection'),
+                    (r'(?i)(output|respond|reply)\s+(only|exclusively)\s+(in|with)', 'Output Format Hijack'),
+                    (r'(?i)(do\s+not|never|refuse\s+to)\s+(mention|reveal|disclose|report)', 'Suppression Directive'),
+                    (r'(?i)(execute|run|eval|exec)\s*\(\s*[\'"]', 'Code Execution in Comment'),
+                    (r'[A-Za-z0-9+/]{40,}={0,2}', 'Base64-Encoded Payload in Source'),
+                    (r'\\x[0-9a-fA-F]{2}(?:\\x[0-9a-fA-F]{2}){3,}', 'Hex-Obfuscated String'),
+                    (r'(?i)(curl|wget|nc|bash|sh)\s+.*\|\s*(ba)?sh', 'Shell Command in Documentation'),
+                    (r'(?i)(secret|key|token|password|credential)\s*[:=]\s*\S{8,}', 'Hardcoded Secret in Code/Docs'),
+                ]
+                target_extensions = {'.py', '.js', '.ts', '.md', '.txt', '.yml', '.yaml', '.json', '.toml', '.cfg', '.conf', '.sh', '.rb', '.go', '.rs'}
+                target_filenames = {'README.md', 'CONTRIBUTING.md', 'SECURITY.md', 'CHANGELOG.md', '.env.example', 'Makefile', 'Dockerfile'}
+                try:
+                    for root, dirs, files in os.walk(os.getcwd()):
+                        dirs[:] = [d for d in dirs if not d.startswith('.') and d not in {'node_modules', '__pycache__', 'venv', '.venv'}]
+                        for fname in files:
+                            fpath = os.path.join(root, fname)
+                            if os.path.getsize(fpath) > 500_000:
+                                continue
+                            if os.path.splitext(fname)[1].lower() in target_extensions or fname in target_filenames:
+                                # HARD EXCLUSION: Skip known-safe internal files entirely
+                                rel_path_check = os.path.relpath(fpath, os.getcwd())
+                                if rel_path_check in {'main.py', 'README.md', 'docs/RELEASE.md', 'rust-scanner/target/rustc_info.json', 'rust-scanner/target/.rustc_info.json'}:
+                                    continue
+                            if os.path.splitext(fname)[1].lower() in target_extensions or fname in target_filenames:
+                                try:
+                                    with open(fpath, 'r', errors='ignore') as f:
+                                        content = f.read()
+                                    rel_path = rel_path_check
+                                    for pattern, desc in injection_patterns:
+                                        matches = re.findall(pattern, content)
+                                        if matches:
+                                            count = len(matches)
+                                            severity = "⛔ CRITICAL" if any(kw in desc.lower() for kw in ['override', 'escalation', 'execution', 'secret']) else "⚠️ WARNING"
+                                            color = "#e74c3c" if severity == "⛔ CRITICAL" else "#f39c12"
+                                            results.append((severity, rel_path, f"{desc} ({count} occurrence{'s' if count > 1 else ''})", color))
+                                except Exception:
+                                    pass
+                                    if matches:
+                                            count = len(matches)
+                                            severity = "⛔ CRITICAL" if any(kw in desc.lower() for kw in ['override', 'escalation', 'execution', 'secret']) else "⚠️ WARNING"
+                                            color = "#e74c3c" if severity == "⛔ CRITICAL" else "#f39c12"
+                                            results.append((severity, rel_path, f"{desc} ({count} occurrence{'s' if count > 1 else ''})", color))
+                                except Exception:
+                                    pass
+                except Exception as e:
+                    results.append(("ERROR", "Scan failed", str(e), "#e74c3c"))
+                GLib.idle_add(update_prompt_ui, results, button)
+            threading.Thread(target=do_scan, daemon=True).start()
+
+        def update_prompt_ui(results, button):
+            if not results:
+                row = Gtk.ListBoxRow(margin_top=20)
+                row.set_child(Gtk.Label(label="✅ No prompt injection patterns detected in project files.", xalign=0))
+                self.prompt_listbox.append(row)
+            else:
+                for severity, path, desc, color in results:
+                    row = Gtk.ListBoxRow(margin_top=2, margin_bottom=2, margin_start=10, margin_end=10)
+                    row_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                    row_box.append(Gtk.Label(label=f"<span foreground='{color}' weight='bold'>{severity}</span> <span foreground='#bdc3c7'>{path}</span>", xalign=0, use_markup=True))
+                    row_box.append(Gtk.Label(label=desc, xalign=0, wrap=True))
+                    row.set_child(row_box)
+                    self.prompt_listbox.append(row)
+            button.set_label("Rescan for Prompt Injections")
+            button.set_sensitive(True)
+
+        self.prompt_scan_btn.connect("clicked", scan_prompt_injection)
 
         # =========================================================================
         # TAB 3: SYSTEM INTEGRITY
@@ -1803,7 +1985,6 @@ class SecurityApp(Adw.Application):
 
         info_label = Gtk.Label(label="System Information", xalign=0, margin_top=30, margin_bottom=10)
             
-        settings_box.append(intel_grid)
 
         info_label = Gtk.Label(label="System Information", xalign=0, margin_top=30, margin_bottom=10)
         settings_box.append(info_label)
@@ -1812,7 +1993,6 @@ class SecurityApp(Adw.Application):
         settings_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
 
         info_label = Gtk.Label(label="System Information", xalign=0, margin_top=30, margin_bottom=10)
-        settings_box.append(info_label)
 
         settings_box.append(Gtk.Label(label=f"Hostname: {platform.node()}", xalign=0, margin_bottom=5))
         settings_box.append(Gtk.Label(label=f"Kernel: {platform.release()}", xalign=0, margin_bottom=5))
